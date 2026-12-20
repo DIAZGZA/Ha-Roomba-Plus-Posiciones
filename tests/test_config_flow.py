@@ -4535,3 +4535,103 @@ class TestSettingsWallsAndDoorsForEveryMap:
         result = await flow.async_step_settings(None)
         defaults = {str(k): k.default() for k in result["data_schema"].schema}
         assert defaults["wall_thickness_cm"] == 15 and defaults["door_width_cm"] == 100
+
+
+class _FakeOffAligner:
+    """Minimal aligner double for the room-offsets option tests."""
+
+    def __init__(self, names, rids):
+        self._names = dict(names)
+        self.room_polygons_umf = {
+            r: [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)] for r in rids
+        }
+
+    def rid_to_name(self):
+        return self._names
+
+
+class TestRoomOffsetsOptions:
+    """ROOM-OFFSETS (DIAZGZA): the per-room position fine-tuning option step."""
+
+    def _flow(self, umf_aligner=None, options=None):
+        from custom_components.roomba_plus.models import MapCapability
+
+        flow = _make_options_flow()
+        flow.config_entry.runtime_data.map_capability = MapCapability.SMART
+        flow.config_entry.runtime_data.umf_aligner = umf_aligner
+        flow.config_entry.options = options or {}
+        return flow
+
+    def test_choices_from_aligner(self):
+        flow = self._flow(_FakeOffAligner({"5": "Kitchen", "12": "Hall"}, ["5", "12"]))
+        assert flow._room_offset_choices() == [("5", "Kitchen"), ("12", "Hall")]
+
+    def test_choices_fallback_to_named_zones(self):
+        flow = self._flow(None, {"smart_zone_data": {"7": {"name": "Bath"}}})
+        assert flow._room_offset_choices() == [("7", "Bath")]
+
+    def test_choices_unknown_rid_uses_id(self):
+        flow = self._flow(_FakeOffAligner({}, ["9"]))
+        assert flow._room_offset_choices() == [("9", "9")]
+
+    @pytest.mark.asyncio
+    async def test_abort_when_no_rooms(self):
+        flow = self._flow(None, {})
+        result = await flow.async_step_room_offsets(None)
+        assert result["type"] == "abort"
+        assert result["reason"] == "room_offsets_no_rooms"
+
+    @pytest.mark.asyncio
+    async def test_shows_room_dropdown(self):
+        flow = self._flow(_FakeOffAligner({"5": "Kitchen"}, ["5"]))
+        flow.async_show_form = MagicMock(side_effect=lambda **kw: kw)
+        result = await flow.async_step_room_offsets(None)
+        assert result["step_id"] == "room_offsets"
+        assert "room" in {str(k) for k in result["data_schema"].schema.keys()}
+
+    @pytest.mark.asyncio
+    async def test_selecting_room_goes_to_edit(self):
+        flow = self._flow(_FakeOffAligner({"5": "Kitchen"}, ["5"]))
+        flow.async_show_form = MagicMock(side_effect=lambda **kw: kw)
+        result = await flow.async_step_room_offsets({"room": "5"})
+        assert flow._room_offset_rid == "5"
+        assert result["step_id"] == "room_offset_edit"
+
+    @pytest.mark.asyncio
+    async def test_edit_saves_offset(self):
+        from custom_components.roomba_plus.const import CONF_ROOM_OFFSETS
+
+        flow = self._flow(_FakeOffAligner({"5": "Kitchen"}, ["5"]))
+        flow._room_offset_rid = "5"
+        flow.async_create_entry = MagicMock(side_effect=lambda **kw: kw)
+        result = await flow.async_step_room_offset_edit({"dx": 100.0, "dy": -50.0})
+        assert result["data"][CONF_ROOM_OFFSETS]["5"] == [100.0, -50.0]
+
+    @pytest.mark.asyncio
+    async def test_edit_zero_clears_offset(self):
+        from custom_components.roomba_plus.const import CONF_ROOM_OFFSETS
+
+        flow = self._flow(
+            _FakeOffAligner({"5": "Kitchen"}, ["5"]),
+            {CONF_ROOM_OFFSETS: {"5": [100.0, 0.0]}},
+        )
+        flow._room_offset_rid = "5"
+        flow.async_create_entry = MagicMock(side_effect=lambda **kw: kw)
+        result = await flow.async_step_room_offset_edit({"dx": 0.0, "dy": 0.0})
+        assert "5" not in result["data"][CONF_ROOM_OFFSETS]
+
+    @pytest.mark.asyncio
+    async def test_edit_without_selection_returns_to_picker(self):
+        flow = self._flow(_FakeOffAligner({"5": "Kitchen"}, ["5"]))
+        flow.async_show_form = MagicMock(side_effect=lambda **kw: kw)
+        result = await flow.async_step_room_offset_edit(None)
+        assert result["step_id"] == "room_offsets"
+
+    @pytest.mark.asyncio
+    async def test_edit_shows_dx_dy_fields(self):
+        flow = self._flow(_FakeOffAligner({"5": "Kitchen"}, ["5"]))
+        flow._room_offset_rid = "5"
+        flow.async_show_form = MagicMock(side_effect=lambda **kw: kw)
+        result = await flow.async_step_room_offset_edit(None)
+        assert result["step_id"] == "room_offset_edit"
+        assert {"dx", "dy"} <= {str(k) for k in result["data_schema"].schema.keys()}
