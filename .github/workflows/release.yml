@@ -1,0 +1,266 @@
+name: Release
+
+# Two ways to run this:
+# 1. Push a tag matching v*.*.* (e.g. `git tag v3.1.0 && git push --tags`) — runs automatically.
+# 2. Actions tab → Release → "Run workflow" → enter a tag manually. Useful for a
+#    safe first test: use a throwaway tag like v0.0.1-test, then delete the
+#    resulting release + tag afterwards from the Releases page if it was just a test.
+#    Manual runs build from whichever branch is selected in the dropdown (defaults
+#    to main) — the new tag is created pointing at that commit.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to package and release (e.g. v3.1.0). Use a throwaway tag like v0.0.1-test for a safe test run — it still gets a real release, but you can delete it afterwards from the Releases page."
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # Every tag, for the comparison with the previous release in
+          # the release body (scripts/build_release_body.py).
+          fetch-depth: 0
+
+      # THE TAG MUST POINT AT THE CODE IT NAMES.
+      #
+      # @utkjmitch: `v4.0.0a36` and `v3.5.2` are the same commit, and
+      # `v4.0.0a37` points at a main-branch commit containing no alpha
+      # code at all. A manual run checks out whichever branch the
+      # dropdown had -- main by default -- and creates the tag there,
+      # so the release ASSET was correct while the source tarball and
+      # `git checkout v4.0.0a37` silently gave something else.
+      #
+      # This compares the manifest in the checked-out tree against the
+      # tag being cut. It cannot fix the wrong branch being selected,
+      # but it turns a silent mismatch into a failed run.
+      - name: Refuse a tag that does not match the checked-out code
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          WANT="${TAG#v}"
+          HAVE=$(python -c "import json;print(json.load(open('custom_components/roomba_plus/manifest.json'))['version'])")
+          if [ "$WANT" != "$HAVE" ]; then
+            echo "::error::Tag ${TAG} would be cut against manifest version ${HAVE}."
+            echo "::error::The checked-out branch does not contain the code this tag names."
+            echo "::error::Re-run and select the branch holding ${WANT}."
+            exit 1
+          fi
+          echo "OK: tag ${TAG} matches manifest ${HAVE}"
+
+      - name: Derive version from tag
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Tag: ${TAG} -> Version: ${VERSION}"
+
+          # BUG FOUND (this session, before ever tagging v4.0.0a0 --
+          # the first alpha-suffixed tag this repo would ever have
+          # produced): the previous prerelease check
+          # (contains(tag,'b') || contains(tag,'rc')) never recognized
+          # "a" (alpha) at all -- a tag like v4.0.0a0 would have been
+          # published as a normal "Latest release", not a pre-release,
+          # directly contradicting the intent of tagging it as alpha.
+          # Matched here with a precise regex (a lowercase letter
+          # immediately after the patch number, then digits -- e.g.
+          # "a0", "b1", "rc2") rather than a blunt substring check, to
+          # avoid any accidental match against an unrelated character
+          # in a future tag format.
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(a|b|rc)[0-9]+$ ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate manifest.json version matches tag
+        run: |
+          MANIFEST_VERSION=$(python3 -c "import json; print(json.load(open('custom_components/roomba_plus/manifest.json'))['version'])")
+          TAG_VERSION="${{ steps.version.outputs.version }}"
+          if [ "$MANIFEST_VERSION" != "$TAG_VERSION" ]; then
+            echo "::error::manifest.json version ($MANIFEST_VERSION) does not match tag version ($TAG_VERSION)"
+            exit 1
+          fi
+          echo "Version check passed: $MANIFEST_VERSION"
+
+      # ── Added (session: CI pipeline review) ────────────────────────────
+      # Zero-failure-before-packaging as a pipeline gate, not a convention
+      # someone has to remember. Placed as early as possible — right after
+      # the cheap version-string check, before spending any time on
+      # release-notes lookup or ZIP packaging. Same full-suite choice
+      # (no --ignore flags) as validate.yml's test job, kept deliberately
+      # consistent: the PR gate and the release gate should never silently
+      # test different things.
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      # uv rather than pip: the same packages in a fraction of the time
+      # (see validate.yml, top of `jobs`).
+      - name: Install uv
+        run: python -m pip install "uv==0.12.18"
+
+      # pycares IS PINNED, and only on this combination.
+      #
+      # Home Assistant 2025.5.2 requires aiodns==3.4.0, which declares
+      # `pycares>=4.0.0` with no upper bound. pycares 5.0.0 removed
+      # `ares_query_a_result`, which aiodns 3.4.0 names in its own type
+      # annotations at class-definition time -- so a fresh install picks
+      # the newest pycares and `import aiohttp` raises AttributeError
+      # before a single test is collected.
+      #
+      # The 2026.10 job is unaffected: its newer HA pins an aiodns that
+      # allows pycares 5. So this is not a general pin, it belongs to
+      # the minimum-version job.
+      #
+      # This is also the thing requirements-test-frozen.txt was doing
+      # that its own comments never claimed: it froze TRANSITIVE
+      # dependencies. Removing it in 4.2 was right about the HA version
+      # it pinned and wrong about what else it held still.
+      - name: Install Home Assistant 2025.5 and test tooling
+        run: |
+          uv pip install --system "pytest-homeassistant-custom-component==0.13.245" \
+                      "pycares==4.11.0" \
+                      aiohttp pillow
+
+      - name: Install roombapy and roombapy-prime
+        run: |
+          uv pip install --system "roombapy==2.0.2" "roombapy-prime[map]==0.8.2"
+
+      - name: Run full test suite (release gate — must pass before packaging)
+        run: |
+          python -m pytest tests/ -q -n auto
+      # ── End added section ───────────────────────────────────────────────
+
+      - name: Prepare release notes
+        id: notes
+        run: |
+          NOTES_FILE="release-notes/${{ steps.version.outputs.tag }}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "path=$NOTES_FILE" >> "$GITHUB_OUTPUT"
+            # THE PAGE, NOT THE FILE: the notes with the channel, the
+            # areas changed since the previous release, a table of
+            # details and links around them (FaserF/ha-openwrt's shape).
+            # The notes file itself stays as written.
+            python scripts/build_release_body.py "${{ steps.version.outputs.tag }}" > "${RUNNER_TEMP}/release-body.md"
+            echo "body=${RUNNER_TEMP}/release-body.md" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No $NOTES_FILE found — release will be created without notes body. Commit it before tagging next time."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build HACS-install ZIP
+        # CRITICAL: zip_release extracts the ENTIRE zip content directly
+        # into custom_components/roomba_plus/ with NO path stripping
+        # (see hacs/integration's async_download_zip_file — unlike the
+        # non-zip_release archive path, which does strip a custom_components/
+        # <domain> prefix, zip_release does not). The zip root must
+        # therefore contain the integration's bare files (__init__.py,
+        # manifest.json, etc.) directly — NOT wrapped in a
+        # custom_components/roomba_plus/ folder. Wrapping it caused a
+        # doubled-nesting bug (custom_components/roomba_plus/
+        # custom_components/roomba_plus/...) for every user updating
+        # through the zip_release path — fixed here for v3.1.2.
+        # hacs.json is intentionally NOT included: HACS reads it directly
+        # from the repo root via the GitHub API, never from this zip.
+        run: |
+          mkdir -p /tmp/hacs-package
+          cp -r custom_components/roomba_plus/. /tmp/hacs-package/
+          cd /tmp/hacs-package
+          zip -r "${GITHUB_WORKSPACE}/ha_roomba_plus.zip" .
+
+      # ── Added (session: CI pipeline review) ────────────────────────────
+      # Directly motivated by a near-miss during this project's own v3.4.2
+      # work: a build was produced with custom_components/roomba_plus/
+      # wrapped inside the zip PLUS hacs.json included — exactly the
+      # doubled-nesting bug the comment above says was already fixed once,
+      # in v3.1.2. Caught only because the packaging logic above was
+      # checked by hand against what had been built; this makes that
+      # check automatic instead of relying on a human noticing again.
+      - name: Validate HACS ZIP structure
+        run: |
+          echo "Checking ha_roomba_plus.zip structure..."
+          FILE_LIST=$(unzip -l ha_roomba_plus.zip | awk 'NR>3 {print $4}' | grep -v '^$')
+
+          if ! echo "$FILE_LIST" | grep -qx "manifest.json"; then
+            echo "::error::manifest.json not found at zip root — is custom_components/roomba_plus/ wrapped instead of flattened?"
+            echo "$FILE_LIST"
+            exit 1
+          fi
+
+          if echo "$FILE_LIST" | grep -q "custom_components"; then
+            echo "::error::Found a 'custom_components' path inside the zip — this is the doubled-nesting bug fixed in v3.1.2. The zip must contain the bare files of custom_components/roomba_plus/ directly, not the folder itself."
+            echo "$FILE_LIST" | grep "custom_components"
+            exit 1
+          fi
+
+          if echo "$FILE_LIST" | grep -qx "hacs.json"; then
+            echo "::error::hacs.json found inside the zip — it must NOT be included; HACS reads it from the repo root via the GitHub API, never from this zip."
+            exit 1
+          fi
+
+          echo "ha_roomba_plus.zip structure OK: manifest.json at root, no custom_components/ wrapper, no hacs.json."
+      # ── End added section ───────────────────────────────────────────────
+
+      - name: Build full-review ZIP
+        run: |
+          mkdir -p /tmp/full-package
+          cp -r custom_components /tmp/full-package/
+          cp -r tests /tmp/full-package/
+          cp -r docs /tmp/full-package/
+          cp -r blueprints /tmp/full-package/
+          cp -r scripts /tmp/full-package/
+          cp -r .github /tmp/full-package/
+          cp hacs.json /tmp/full-package/
+          cp README.md /tmp/full-package/
+          cp pyproject.toml /tmp/full-package/
+          if [ "${{ steps.notes.outputs.found }}" = "true" ]; then
+            cp "${{ steps.notes.outputs.path }}" "/tmp/full-package/RELEASE_NOTES_${{ steps.version.outputs.tag }}.md"
+          fi
+          cd /tmp/full-package
+          zip -r "${GITHUB_WORKSPACE}/ha_roomba_plus-${{ steps.version.outputs.tag }}-full.zip" .
+
+      - name: Create GitHub Release with assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          # THE COMMIT THIS RUN ACTUALLY BUILT.
+          #
+          # @utkjmitch: without this, a manual run creates the tag at
+          # the DEFAULT BRANCH, not at the checked-out commit. So
+          # `v4.0.0a36` and `v3.5.2` became the same commit, and
+          # `v4.0.0a37` landed on a main-branch commit holding no alpha
+          # code -- while the release asset, built from the right tree,
+          # was correct.
+          #
+          # That is the worst shape for this failure: the download works
+          # and `git checkout v4.0.0a37` silently gives something else.
+          # The manifest check above passed because it ran against the
+          # correct tree; the tag was placed afterwards, elsewhere.
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.version.outputs.tag }}
+          body_path: ${{ steps.notes.outputs.found == 'true' && steps.notes.outputs.body || '' }}
+          draft: false
+          prerelease: ${{ steps.version.outputs.prerelease }}
+          files: |
+            ha_roomba_plus.zip
+            ha_roomba_plus-${{ steps.version.outputs.tag }}-full.zip

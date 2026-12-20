@@ -1,0 +1,476 @@
+name: Validate
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+# Added (session: CI pipeline review) — cancels superseded runs on rapid
+# successive pushes to the same PR/branch, so CI minutes aren't spent on
+# runs whose result no longer matters by the time they'd finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# MOVED OUT of this file, into their own workflows, so each can carry a
+# README badge -- GitHub's badge endpoint addresses workflows, not jobs,
+# so a check buried in a ten-job file is invisible from the front page:
+#
+#   hacs.yml      HACS validation
+#   hassfest.yml  Hassfest validation
+#   typing.yml    mypy --strict  (was the `typing` job below)
+#
+# Same triggers as here, so nothing is checked less often than before,
+# and each has its own concurrency group. Deliberately NOT badged as one
+# combined status for this file: ten jobs means ten unrelated ways to
+# put a red mark on the README.
+# SPEED (4.3.0b2). The two test jobs took nearly four minutes. Measured
+# locally on the HA 2025.5 set, the suite alone took 212 s serially with
+# branch coverage; the rest was installing Home Assistant with pip.
+#
+#   - uv installs the same packages as pip (143 of them, identical
+#     versions, checked side by side) in 19 s instead of 113 s cold
+#   - `-n auto` runs the suite on every CPU of the runner
+#   - coverage is measured in ONE job: the Python 3.14 one, where
+#     coverage.py can use sys.monitoring (COVERAGE_CORE=sysmon). There
+#     branch coverage costs about 10 % instead of doubling the run time,
+#     as the older tracer on the HA 2025.5 set does. Line and branch
+#     totals match between the two to within two lines
+#   - tests/conftest.py parses each source once for the guard tests
+#     (6500 parses, 364 sources; a check at the end of the run fails it
+#     if a test changed a shared tree) and skips a pytest-asyncio 0.26
+#     scan that repeated itself for every test
+#
+# Locally, with 2 CPUs: the coverage run 212 s -> 55 s, the HA 2025.5
+# run about 100 s -> 47 s. The runners have 4.
+jobs:
+
+  # TWO COMBINATIONS, deliberately not a matrix. Each HA release fixes
+  # its own Python floor, so the pairs are not free to vary: the minimum
+  # this integration supports (2025.5 on 3.13) and a much newer one
+  # (2026.10 on 3.14, about seventeen months ahead of it).
+  #
+  # This job proves the integration still works against a much newer HA
+  # (2026.10 on Python 3.14, about seventeen months ahead of the pin).
+  # Verified locally: the whole suite passes on both.
+  #
+  # A REAL GATE, not advisory. It carried `continue-on-error: true` while
+  # the combination was new and unproven. It no longer is: the full suite
+  # passes here (6145 passed / 4 skipped) on 2026.8.3 and, checked
+  # separately, on 2026.9.0 as well -- the same counts as the
+  # minimum-version job. Moved to 2026.10.3 in 4.5.1 (10010 passed / 4
+  # skipped, the minimum's counts); it surfaced test stubs that left an
+  # executor thread behind, fixed in the tests. This is also the ONLY job that runs against the HA
+  # version the field actually runs; the a38 breakage that hit every
+  # installation on HA 2026.7+ is exactly the class of failure it exists
+  # to catch, and an advisory job would have gone unread.
+  #
+  # Tests only. Type checking stays on the minimum version, because the
+  # `type: ignore` comments that bridge the two HA APIs are required by
+  # one and redundant on the other -- mypy cannot be satisfied by both
+  # at once, and `warn_unused_ignores` is worth keeping.
+  test-newer-ha:
+    name: Test Suite (HA 2026.10 / Python 3.14)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      # uv, NOT pip, for the packages below; pinned like every other
+      # tool here. No pip cache any more: uv's cold install is faster
+      # than pip's warm one, and the cache would only hold uv itself.
+      - name: Install uv
+        run: python -m pip install "uv==0.12.18"
+
+      # ONE version number, not two. Every phahc release pins Home
+      # Assistant EXACTLY (0.13.374 -> homeassistant==2026.10.3), so
+      # naming both is redundant -- and worse, naming only HA leaves the
+      # phahc version implicit: pip picks the newest release compatible
+      # with the HA pin, which silently drags pytest, pytest-asyncio and
+      # syrupy along with it. Harmless while this job was advisory; now
+      # that it gates, a new phahc release could break an unrelated PR
+      # with no change to this repo or to HA. Pinning phahc fixes both
+      # halves at once and makes an upgrade a deliberate edit.
+      #
+      # This mirrors what the minimum-version job does for HA 2025.5.
+      #
+      # roombapy 2.0.1 since 4.2, and it brings `aiomqtt` with it -- the
+      # 1.x line used paho-mqtt. Installed as a dependency rather than
+      # named here; the note that used to sit at this spot said aiomqtt
+      # "arrives with roombapy 2.0", and it has.
+      #
+      # THE VERSION HERE MUST MATCH manifest.json. A CI that installs
+      # the old library tests the old library: the whole 4.2 async
+      # migration would have passed against 1.9.1 without touching a
+      # single line of what it changed.
+      - name: Install a recent Home Assistant and test tooling
+        run: |
+          uv pip install --system "pytest-homeassistant-custom-component==0.13.374" \
+                      "roombapy==2.0.2" aiohttp pillow
+
+      # --no-deps is NOT required here:
+      # phahc 0.13.374 allows paho-mqtt 2.x, so roombapy-prime's own
+      # constraint (>=2.0,<3.0) is satisfiable and `pip check` is clean.
+      # Kept anyway, so both test jobs install it identically and the
+      # roombapy-prime pin guard sees the same string in both.
+      - name: Install roombapy-prime (--no-deps, for parity with the pinned job)
+        run: uv pip install --system --no-deps "roombapy-prime==0.8.2"
+
+      # COVERAGE LIVES HERE since 4.3.0b2, not in the minimum-version
+      # job: see the note at the top of `jobs`. Every module is at 95 %
+      # on both HA versions, so the gate below means the same thing it
+      # did there.
+      - name: Run full test suite with coverage
+        env:
+          COVERAGE_CORE: sysmon
+        run: |
+          python -m pytest tests/ -q -p no:randomly -n auto \
+            --cov=custom_components/roomba_plus --cov-branch \
+            --cov-report=term-missing --cov-report=xml
+
+      # BRANCHES, NOT JUST LINES. Line coverage cannot see a condition
+      # whose true side never happens -- and that is what several of the
+      # worst faults here looked like. `cleaned_in_room` was read in a
+      # guard and assigned True nowhere, so the route behind that guard
+      # was dead while every line around it counted as covered.
+      #
+      # Branch coverage reports those as partial: 43 of them in
+      # room_cleaning.py alone the first time it was switched on. That
+      # number is information, not a target -- plenty are defensive
+      # branches nobody should manufacture a test for.
+      #
+      # THE GATE IS PER MODULE, AND ON LINES. The quality scale's
+      # test-coverage rule asks for more than 95 % in every module. Since
+      # 4.2.11 all 84 are there, so a floor is no longer a number without a
+      # baseline -- it is the rule itself. The check counts lines from
+      # coverage.xml rather than reading the rounded terminal report, which
+      # prints 94.6 % as 95 % and once let three short modules through.
+      # Branch coverage is printed per module for information only.
+      - name: Check 95 % line coverage in every module
+        run: python scripts/check_coverage_per_module.py coverage.xml
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: coverage.xml
+          retention-days: 30
+
+  test:
+    name: Test Suite (HA 2025.5 / Python 3.13 — the supported minimum)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # THE MINIMUM WE ACTUALLY CLAIM, which this job did not test until
+      # 4.2. It ran HA 2025.1.4 on Python 3.12 from a pinned set, while
+      # manifest and hacs.json both say 2025.5.0 -- a combination no user
+      # can have, since HA 2025.5 requires Python >= 3.13.2.
+      #
+      # roombapy 2.x forced the issue rather than creating it: it needs
+      # aiomqtt, aiomqtt imports `paho.mqtt.enums.CallbackAPIVersion` at
+      # module level, and the newest phahc that runs on 3.12 (0.13.205)
+      # pins paho-mqtt==1.6.1, which has no such module. No version of
+      # anything satisfies both.
+      #
+      # phahc 0.13.245 brings HA 2025.5.2 and pins paho-mqtt==2.1.0, so
+      # the paho conflict that needed a --no-deps workaround for
+      # roombapy-prime simply does not exist here. The pinned dependency
+      # set that documented it (requirements-test-frozen.txt) is gone
+      # with it: it existed to freeze HA 2025.1.4, a version this
+      # integration has not supported since its minimum became 2025.5.
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        run: python -m pip install "uv==0.12.18"
+
+      # pycares IS PINNED, and only on this combination.
+      #
+      # Home Assistant 2025.5.2 requires aiodns==3.4.0, which declares
+      # `pycares>=4.0.0` with no upper bound. pycares 5.0.0 removed
+      # `ares_query_a_result`, which aiodns 3.4.0 names in its own type
+      # annotations at class-definition time -- so a fresh install picks
+      # the newest pycares and `import aiohttp` raises AttributeError
+      # before a single test is collected.
+      #
+      # The 2026.10 job is unaffected: its newer HA pins an aiodns that
+      # allows pycares 5. So this is not a general pin, it belongs to
+      # the minimum-version job.
+      #
+      # This is also the thing requirements-test-frozen.txt was doing
+      # that its own comments never claimed: it froze TRANSITIVE
+      # dependencies. Removing it in 4.2 was right about the HA version
+      # it pinned and wrong about what else it held still.
+      - name: Install Home Assistant 2025.5 and test tooling
+        run: |
+          uv pip install --system "pytest-homeassistant-custom-component==0.13.245" \
+                      "pycares==4.11.0" \
+                      aiohttp pillow
+
+      - name: Install roombapy and roombapy-prime
+        run: |
+          uv pip install --system "roombapy==2.0.2" "roombapy-prime[map]==0.8.2"
+
+      # THESE THREE NEED THE LIBRARIES. They ran in the markdown job, which
+      # installs nothing: one failed on `import yaml`, and the other two
+      # skipped and passed without checking anything. Here the manifest's
+      # own pins are installed, and with CI set a missing library fails
+      # them rather than skipping.
+
+      # A field the UI offers and the schema refuses is worse than an
+      # undocumented one: Home Assistant validates before any handler
+      # runs, so the user is told a field we documented is invalid.
+      # Happened three times before this check existed.
+      - name: Documented service fields are accepted by their schemas
+        run: python3 scripts/check_service_schemas.py
+
+      # The other half of the same blind spot: the client is typed `Any`
+      # on the entity base, so mypy checks no attribute read off it.
+      # Two renamed attributes survived the 4.2 migration that way.
+      - name: Check attributes read off the robot client exist
+        run: python3 scripts/check_client_attributes.py
+
+      # This one had drifted: three entries named tables that had since
+      # been renamed -- `CLEAN_BASE_LABELS` to `CLEAN_BASE_STATUS_SLUGS`
+      # and so on, when the values became translation slugs. The guard
+      # reported them as missing and the renamed tables as
+      # undocumented, and exited non-zero.
+      #
+      # Nobody noticed because its own test reads the script's source
+      # rather than running it. Wiring it up here is what makes a rename
+      # like that show up next time.
+      - name: Check vendor value tables
+        run: python3 scripts/check_vendor_value_tables.py
+
+      # Coverage is measured in the Python 3.14 job (see the top of
+      # `jobs`). Here the suite only has to pass.
+      - name: Run full test suite
+        run: python -m pytest tests/ -q -n auto
+
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      # PINNED (4.5.2), like every other tool here: an unpinned ruff can
+      # turn CI red with nothing changed in this repository. Raise it on
+      # purpose, after `ruff check .` passes locally with the new one.
+      - name: Install ruff
+        run: pip install "ruff==0.17.3"
+
+      # F = Pyflakes rule family (see pyproject.toml's [tool.ruff.lint] for
+      # why only F, and why formatting/style rules are deliberately not
+      # enabled). Exceptions (58 sensor.py SENSOR-SPLIT facade re-exports,
+      # 19 TYPE_CHECKING forward-reference false positives) are annotated
+      # inline with `# noqa: F401`/`# noqa: F821` at the specific lines —
+      # nothing hidden in this workflow or in an external filter.
+      - name: Run ruff check
+        run: ruff check .
+
+  # The `typing` job lives in typing.yml now, so the strict-typing badge
+  # has a workflow to point at. Same environment, same ratchet script.
+
+  translations:
+    name: Translation Completeness
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Check strings.json vs. all translations/*.json
+        run: python3 scripts/check_translations.py
+
+  # NOTHING PRIVATE IN WHAT A CHANGE ADDS (4.3.6): home addresses, MACs,
+  # robot ids and passwords, e-mail addresses, cloud keys. Test fixtures
+  # come from testers' diagnostics and logs, which carry all of these.
+  # Only added lines are read, so what is already in the history does
+  # not fail every run.
+  private-data:
+    name: No Private Data
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Check the lines this change adds
+        env:
+          # A pull request against its base, a push against what was there
+          # before it. A schedule or a manual run has neither and checks
+          # nothing new.
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            BASE="HEAD"
+          fi
+          python3 scripts/check_private_data.py --base "$BASE"
+
+  blueprints:
+    name: Blueprint Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install pyyaml jinja2
+
+      - name: Validate blueprint YAML + Jinja syntax
+        run: python3 scripts/validate_blueprints.py
+
+  version-badge:
+    name: Version Badge Consistency
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # Directly motivated by a real drift found during this project's own
+      # v3.4.2 work: the README badge stayed at "3.4.0" through two
+      # subsequent releases before being caught by hand. Runs on every
+      # push to main (not just at release time — release.yml's own
+      # manifest-vs-tag check is a different, narrower check), so drift
+      # can't sit unnoticed between releases again.
+      - name: Check README badge vs. manifest.json
+        run: python3 scripts/check_version_badge.py
+
+      # Directly motivated by real, repeated drift: manifest.json and both
+      # CI workflow files each carry their own literal roombapy-prime pin
+      # string, and these have drifted out of sync from each other more
+      # than once (a version bump touching one or two references but not
+      # all three) -- once leading to CI silently testing a stale
+      # roombapy-prime commit for an entire session before being noticed.
+      - name: Check roombapy-prime pin consistency
+        run: python3 scripts/check_roombapy_prime_pin.py
+
+  markdown-links:
+    name: Markdown Link Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # A REAL GATE. It ran with `continue-on-error: true` while the
+      # script's GitHub-anchor reimplementation was unverified against
+      # emoji and em-dash headings. It has since been checked against
+      # github-slugger 2.0.0 over all 245 headings in README.md and
+      # docs/*.md: zero divergence.
+      #
+      # Getting there found a real defect. The em-dash suspicion was
+      # unfounded, but six COMPARISON.md anchors WERE broken on the
+      # rendered page -- GitHub keeps the space an emoji leaves behind
+      # and turns it into a leading hyphen. A trim in slugify() had been
+      # added to make the script agree with the already-broken links,
+      # which is why this job stayed green while the docs were wrong.
+      # The emoji were removed from those headings (and from one in
+      # FEATURES.md), the trim was removed, and the two now agree by
+      # construction.
+      - name: Check relative markdown links
+        run: python3 scripts/check_markdown_links.py
+
+      # STAGE 0 GUARDS. Each was written after a real bug of its own
+      # shape, and each found another on its first run.
+      - name: Check generation parity
+        run: python3 scripts/check_generation_parity.py
+
+      - name: Check command path parity
+        run: python3 scripts/check_command_path_parity.py
+
+      # An attribute created empty and never filled is a feature that
+      # silently does nothing, and the suite passes either way -- tests
+      # check what a function does with its input, not whether it is
+      # ever given one. Four of these were found by users in one day.
+      - name: No attribute is created empty and never filled
+        run: python3 scripts/check_never_filled.py
+
+      # Added with the 4.2 async migration, and the only thing that can
+      # catch this mistake: neither mypy nor the tests see a roombapy
+      # coroutine handed to async_add_executor_job. The suite passed
+      # 6197 tests against a build where 46 commands never reached the
+      # robot.
+      - name: Check no roombapy coroutine runs in an executor
+        run: python3 scripts/check_no_executor_coroutines.py
+
+      # The manifest is the only pin users get. A workflow installing a
+      # different version tests a build nobody runs -- and passes.
+      # During the 4.2 migration the manifest said roombapy 2.0.1 while
+      # this file still installed 1.9.1.
+      - name: Check CI pins match the manifest
+        run: python3 scripts/check_ci_pins_match_manifest.py
+
+      - name: Check cloud request budget
+        run: python3 scripts/check_request_budget.py
+
+      # Every late import either guards a real cycle or states another
+      # reason. Established on its first run that NONE of them guards a
+      # cycle -- the opposite of what the refactoring plan assumed.
+      - name: Check late imports
+        run: python3 scripts/check_late_imports.py
+
+      # THE MESSAGE IS THE POINT. All three of these also run inside the
+      # test suite, so coverage is not the reason they are here -- a
+      # failure there reads as "one test in test_quality_scale.py
+      # failed", which says nothing about which files are wrong or why.
+      #
+      # Each of these scripts prints the offending file, the line and an
+      # explanation of the mistake it exists for. That output is half
+      # their value and is invisible behind a pytest assertion.
+      - name: Check Prime code reads Prime sources
+        run: python3 scripts/check_prime_sources.py
+
+      - name: Check runtime data reads are declared
+        run: python3 scripts/check_runtime_data_reads.py
+
+      # An inventory rather than a gate: prints which tests assert on
+      # values nobody has confirmed. Fails only if a marker carries no
+      # reason.
+      - name: List assumed tests
+        run: python3 scripts/list_assumed_tests.py
