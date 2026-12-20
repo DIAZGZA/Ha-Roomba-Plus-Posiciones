@@ -2,6 +2,15 @@
   <img src="assets/logo.png" alt="Roomba+ Posiciones" width="440">
 </p>
 
+<p align="center">
+  <b>Español</b> ·
+  <a href="README.en.md">English</a> ·
+  <a href="README.fr.md">Français</a> ·
+  <a href="README.it.md">Italiano</a> ·
+  <a href="README.de.md">Deutsch</a> ·
+  <a href="README.pt.md">Português</a>
+</p>
+
 # Roomba+ · Posiciones — iRobot en Home Assistant
 
 [![Abrir en HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=DIAZGZA&repository=Ha-Roomba-Plus-Posiciones&category=integration)
