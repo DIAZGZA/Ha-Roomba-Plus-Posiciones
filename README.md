@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Roomba+ Posiciones" width="440">
+</p>
+
 # Roomba+ · Posiciones — iRobot en Home Assistant
 
 [![Abrir en HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=DIAZGZA&repository=Ha-Roomba-Plus-Posiciones&category=integration)
